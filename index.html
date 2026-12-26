@@ -1104,12 +1104,44 @@
         return String(str ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;').replace(/'/g, '&#39;');
       }
 
-      function parseNum(raw) {
-        const s = String(raw ?? '').trim()
+      function parseNum(raw, isRate = false) {
+        let s = String(raw ?? '').trim()
           .replace(/[٠-٩]/g, d => String('٠١٢٣٤٥٦٧٨٩'.indexOf(d)))
           .replace(/[۰-۹]/g, d => String('۰۱۲۳۴۵۶۷۸۹'.indexOf(d)))
-          .replace(/[٬,]/g, '').replace(/٫/g, '.');
+          .replace(/٫/g, '.')
+          .replace(/٬/g, ',')
+          .replace(/[\s\u00A0]+/g, '');
         if (!s) return NaN;
+
+        const hasComma = s.includes(',');
+        const hasDot = s.includes('.');
+
+        if (hasComma && hasDot) {
+          // Last separator is the decimal point; the other is thousands
+          if (s.lastIndexOf(',') > s.lastIndexOf('.')) {
+            s = s.replace(/\./g, '').replace(/,/g, '.');
+          } else {
+            s = s.replace(/,/g, '');
+          }
+        } else if (hasComma) {
+          const commaCount = (s.match(/,/g) || []).length;
+          if (isRate && commaCount === 1) {
+            // Exchange rates use a single comma as decimal separator (e.g. 6,25 or 6,220)
+            s = s.replace(',', '.');
+          } else if (commaCount === 1) {
+            const parts = s.split(',');
+            // Treat as thousands only when formatted like 1,000 or 50,000 (not 12,50 or 0,125)
+            if (parts[1].length === 3 && parts[0].length >= 1 && parts[0] !== '0') {
+              s = parts.join('');
+            } else {
+              s = parts[0] + '.' + parts[1];
+            }
+          } else {
+            // Multiple commas = thousands separators
+            s = s.replace(/,/g, '');
+          }
+        }
+
         const n = Number(s);
         return Number.isFinite(n) ? n : NaN;
       }
@@ -1507,19 +1539,20 @@
         if (activeTab === 'cashbox') renderCashboxTab();
       }
 
-      const getInputBox = () => window.innerWidth >= 640 ? els.ratesTableBody : els.ratesMobileList;
+      const getInputBox = () => (els.ratesTableBody && els.ratesTableBody.offsetParent !== null) ? els.ratesTableBody : els.ratesMobileList;
 
       function saveSingleRow(id) {
         const box = getInputBox();
         const bEl = box.querySelector('input[data-field="buy"][data-id="' + id + '"]');
         const sEl = box.querySelector('input[data-field="sell"][data-id="' + id + '"]');
         if (!bEl || !sEl) return;
-        const buy = parseNum(bEl.value), sell = parseNum(sEl.value);
+        const buy = parseNum(bEl.value, true), sell = parseNum(sEl.value, true);
         if (!Number.isFinite(buy) || buy <= 0 || !Number.isFinite(sell) || sell <= 0) { showToast('أدخل أسعار صالحة أكبر من صفر'); return; }
         const c = state.currencies.find(x => x.id === id); if (!c) return;
         if (Math.abs(c.buy - buy) > 1e-7 || Math.abs(c.sell - sell) > 1e-7) {
           c.prevBuy = c.buy; c.prevSell = c.sell; c.buy = buy; c.sell = sell; c.updatedAt = new Date().toISOString();
-          saveState(); showToast('تم تحديث سعر ' + c.nameAr);
+          saveState();
+          showToast(sell < buy ? 'تم الحفظ (تنبيه: سعر البيع أقل من الشراء)' : 'تم تحديث سعر ' + c.nameAr);
         }
         editingRowId = null; renderAll();
       }
@@ -1532,7 +1565,7 @@
           const id = bEl.getAttribute('data-id');
           const sEl = box.querySelector('input[data-field="sell"][data-id="' + id + '"]');
           if (!sEl) return;
-          const buy = parseNum(bEl.value), sell = parseNum(sEl.value);
+          const buy = parseNum(bEl.value, true), sell = parseNum(sEl.value, true);
           if (!Number.isFinite(buy) || buy <= 0 || !Number.isFinite(sell) || sell <= 0) { bad = true; return; }
           pending.push({ id, buy, sell });
         });
@@ -1573,7 +1606,7 @@
       function updateTxPreview() {
         const c = state.currencies.find(x => x.id === els.txCurrencySelect.value);
         const base = getBaseInfo();
-        const amt = parseNum(els.txAmountInput.value), rate = parseNum(els.txRateInput.value);
+        const amt = parseNum(els.txAmountInput.value), rate = parseNum(els.txRateInput.value, true);
         els.txFormWarning.classList.add('hidden');
         if (!c) return;
         const isSell = txFormType === 'sell';
@@ -1733,10 +1766,17 @@
         if (e.key === 'Enter') { e.preventDefault(); isBulkEdit ? saveBulkEdits() : saveSingleRow(e.target.getAttribute('data-id')); }
         else if (e.key === 'Escape') { e.preventDefault(); isBulkEdit ? (isBulkEdit = false, renderAll()) : (editingRowId = null, renderBoard()); }
       }
+      function onInlineFocus(e) {
+        if (e.target && e.target.classList && e.target.classList.contains('rate-edit-input')) {
+          setTimeout(() => { try { e.target.select(); } catch (err) {} }, 20);
+        }
+      }
       els.ratesTableBody.addEventListener('click', onBoardClick);
       els.ratesMobileList.addEventListener('click', onBoardClick);
       els.ratesTableBody.addEventListener('keydown', onInlineKey);
       els.ratesMobileList.addEventListener('keydown', onInlineKey);
+      els.ratesTableBody.addEventListener('focusin', onInlineFocus);
+      els.ratesMobileList.addEventListener('focusin', onInlineFocus);
 
       els.closeTxModalBtn.addEventListener('click', () => els.txModal.classList.add('hidden'));
       els.cancelTxModalBtn.addEventListener('click', () => els.txModal.classList.add('hidden'));
@@ -1752,7 +1792,7 @@
       els.txForm.addEventListener('submit', e => {
         e.preventDefault(); els.txFormError.classList.add('hidden');
         const c = state.currencies.find(x => x.id === els.txCurrencySelect.value);
-        const amt = parseNum(els.txAmountInput.value), rate = parseNum(els.txRateInput.value);
+        const amt = parseNum(els.txAmountInput.value), rate = parseNum(els.txRateInput.value, true);
         if (!c || !Number.isFinite(amt) || amt <= 0 || !Number.isFinite(rate) || rate <= 0) {
           els.txFormError.textContent = 'يرجى إدخال مبلغ وسعر صالحين أكبر من صفر.'; els.txFormError.classList.remove('hidden'); return;
         }
@@ -1839,7 +1879,7 @@
         const id = els.formCurrencyId.value;
         const code = els.formCode.value.trim().toUpperCase().replace(/[^A-Z]/g, '');
         const nameAr = els.formNameAr.value.trim(), nameEn = els.formNameEn.value.trim(), note = els.formNote.value.trim();
-        const buy = parseNum(els.formBuy.value), sell = parseNum(els.formSell.value), active = els.formActive.checked;
+        const buy = parseNum(els.formBuy.value, true), sell = parseNum(els.formSell.value, true), active = els.formActive.checked;
         if (!code || code.length < 2 || !nameAr || !Number.isFinite(buy) || buy <= 0 || !Number.isFinite(sell) || sell <= 0) {
           els.formError.textContent = 'يرجى تعبئة الحقول المطلوبة بأسعار صالحة.'; els.formError.classList.remove('hidden'); return;
         }
